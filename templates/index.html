@@ -27,10 +27,15 @@
       e.preventDefault();
       const data = new FormData(form);
       document.getElementById("result").innerHTML = "<p>Checking...</p>";
-      const res = await fetch("/upload", { method: "POST", body: data });
-      const json = await res.json();
-      document.getElementById("result").innerHTML =
-        "<pre>" + JSON.stringify(json, null, 2) + "</pre>";
+      try {
+        const res = await fetch("/upload", { method: "POST", body: data });
+        const json = await res.json();
+        document.getElementById("result").innerHTML =
+          "<pre>" + JSON.stringify(json, null, 2) + "</pre>";
+      } catch {
+        document.getElementById("result").innerHTML =
+          "<pre>Unable to check the APK. Please try again.</pre>";
+      }
     };
   </script>
 </body>
