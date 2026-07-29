@@ -4,34 +4,201 @@
   <meta charset="UTF-8">
   <title>16KB Page Alignment Checker</title>
   <style>
-    body { font-family: Arial, sans-serif; background: #f6f8fa; text-align: center; padding-top: 100px; }
-    form { background: white; padding: 30px; border-radius: 12px; box-shadow: 0 4px 8px rgba(0,0,0,0.1); display: inline-block; }
-    input[type="file"] { margin: 15px 0; }
-    button { background-color: #000; color: white; border: none; padding: 10px 20px; border-radius: 8px; cursor: pointer; }
-    button:hover { background-color: #333; }
-    pre { text-align: left; margin: 20px auto; width: 70%; background: #222; color: #0f0; padding: 10px; border-radius: 8px; }
+    :root { color-scheme: light dark; font-family: Georgia, "Times New Roman", serif; }
+    body { min-height: 100vh; margin: 0; background: #f1efe8; color: #20211f; display: grid; place-items: center; }
+    main { width: min(760px, calc(100% - 32px)); padding: 64px 0; }
+    h1 { margin: 0 0 8px; font-size: clamp(2rem, 6vw, 4rem); line-height: 0.95; letter-spacing: -0.05em; }
+    .intro { max-width: 580px; margin: 0 0 32px; color: #62635f; font-family: system-ui, sans-serif; }
+    form { background: #fffdf8; padding: 28px; border: 1px solid #cfcec7; border-radius: 4px; box-shadow: 10px 10px 0 #d8d4c8; }
+    input[type="file"] { display: block; width: 100%; margin-bottom: 20px; font-family: system-ui, sans-serif; }
+    button { background: #25352e; color: #fffdf8; border: 0; padding: 12px 20px; border-radius: 2px; cursor: pointer; font: 700 0.9rem system-ui, sans-serif; }
+    button:hover { background: #3c5147; }
+    button:disabled { cursor: wait; opacity: 0.65; }
+    #status { min-height: 24px; margin: 28px 0 10px; color: #4c4d49; font: 600 0.9rem system-ui, sans-serif; }
+    pre { overflow: auto; margin: 0; background: #202622; color: #d9f0df; padding: 20px; border-radius: 4px; text-align: left; font: 0.84rem/1.55 ui-monospace, monospace; }
+    .error { color: #9c2f2f !important; }
+    @media (prefers-color-scheme: dark) {
+      body { background: #171a18; color: #eeeae0; }
+      .intro, #status { color: #b7b5ad; }
+      form { background: #202420; border-color: #454a45; box-shadow: 10px 10px 0 #101210; }
+    }
   </style>
 </head>
 <body>
-  <h2>APK 16KB Page Alignment Checker</h2>
-  <form id="uploadForm" enctype="multipart/form-data">
-    <input type="file" name="apk" accept=".apk" required />
-    <br>
-    <button type="submit">Check APK</button>
-  </form>
-  <div id="result"></div>
+  <main>
+    <h1>APK 16KB Page Alignment Checker</h1>
+    <p class="intro">Checks native libraries directly in your browser. Your APK stays on this device, so large debug builds are supported.</p>
+    <form id="uploadForm">
+      <input id="apkInput" type="file" name="apk" accept=".apk,application/vnd.android.package-archive" required>
+      <button id="submitButton" type="submit">Check APK</button>
+    </form>
+    <p id="status" aria-live="polite"></p>
+    <pre id="result" hidden></pre>
+  </main>
 
   <script>
+    const PAGE_SIZE = 16384n;
     const form = document.getElementById("uploadForm");
-    form.onsubmit = async (e) => {
-      e.preventDefault();
-      const data = new FormData(form);
-      document.getElementById("result").innerHTML = "<p>Checking...</p>";
-      const res = await fetch("/upload", { method: "POST", body: data });
-      const json = await res.json();
-      document.getElementById("result").innerHTML =
-        "<pre>" + JSON.stringify(json, null, 2) + "</pre>";
-    };
+    const apkInput = document.getElementById("apkInput");
+    const submitButton = document.getElementById("submitButton");
+    const status = document.getElementById("status");
+    const result = document.getElementById("result");
+
+    function readUnsigned(view, offset, byteLength, littleEndian) {
+      if (byteLength === 2) return BigInt(view.getUint16(offset, littleEndian));
+      if (byteLength === 4) return BigInt(view.getUint32(offset, littleEndian));
+      return view.getBigUint64(offset, littleEndian);
+    }
+
+    function checkSoAlignment(bytes) {
+      if (bytes.length < 52 || bytes[0] !== 0x7f || bytes[1] !== 0x45 || bytes[2] !== 0x4c || bytes[3] !== 0x46) {
+        throw new Error("File is not a valid ELF binary");
+      }
+
+      const elfClass = bytes[4];
+      const dataEncoding = bytes[5];
+      const littleEndian = dataEncoding === 1;
+      if ((elfClass !== 1 && elfClass !== 2) || (dataEncoding !== 1 && dataEncoding !== 2)) {
+        throw new Error("Unsupported ELF format");
+      }
+
+      const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+      const is64Bit = elfClass === 2;
+      const programHeaderOffset = readUnsigned(view, is64Bit ? 32 : 28, is64Bit ? 8 : 4, littleEndian);
+      const entrySize = Number(readUnsigned(view, is64Bit ? 54 : 42, 2, littleEndian));
+      const entryCount = Number(readUnsigned(view, is64Bit ? 56 : 44, 2, littleEndian));
+      const minimumEntrySize = is64Bit ? 56 : 32;
+      const issues = [];
+
+      if (entrySize < minimumEntrySize) throw new Error("Invalid ELF program header size");
+
+      for (let index = 0; index < entryCount; index += 1) {
+        const headerOffset = Number(programHeaderOffset) + index * entrySize;
+        if (headerOffset + minimumEntrySize > bytes.byteLength) throw new Error("ELF program header is outside the file");
+        if (Number(readUnsigned(view, headerOffset, 4, littleEndian)) !== 1) continue;
+
+        const fileOffset = readUnsigned(view, headerOffset + (is64Bit ? 8 : 4), is64Bit ? 8 : 4, littleEndian);
+        const virtualAddress = readUnsigned(view, headerOffset + (is64Bit ? 16 : 8), is64Bit ? 8 : 4, littleEndian);
+        const alignment = readUnsigned(view, headerOffset + (is64Bit ? 48 : 28), is64Bit ? 8 : 4, littleEndian);
+        const aligned = alignment >= PAGE_SIZE || (fileOffset % PAGE_SIZE === 0n && virtualAddress % PAGE_SIZE === 0n);
+
+        if (!aligned) {
+          issues.push({
+            p_align: Number(alignment),
+            p_offset: Number(fileOffset),
+            p_vaddr: Number(virtualAddress),
+          });
+        }
+      }
+
+      return issues;
+    }
+
+    function findEndOfCentralDirectory(bytes) {
+      const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+      const firstPossibleOffset = Math.max(0, bytes.length - 65557);
+      for (let offset = bytes.length - 22; offset >= firstPossibleOffset; offset -= 1) {
+        if (view.getUint32(offset, true) === 0x06054b50) return offset;
+      }
+      throw new Error("Invalid APK: ZIP directory was not found");
+    }
+
+    function listNativeLibraries(bytes) {
+      const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+      const directoryEnd = findEndOfCentralDirectory(bytes);
+      const entryCount = view.getUint16(directoryEnd + 10, true);
+      let offset = view.getUint32(directoryEnd + 16, true);
+      const decoder = new TextDecoder();
+      const entries = [];
+
+      if (entryCount === 0xffff || offset === 0xffffffff) throw new Error("ZIP64 APK files are not supported");
+
+      for (let index = 0; index < entryCount; index += 1) {
+        if (view.getUint32(offset, true) !== 0x02014b50) throw new Error("Invalid APK central directory");
+        const method = view.getUint16(offset + 10, true);
+        const compressedSize = view.getUint32(offset + 20, true);
+        const fileNameLength = view.getUint16(offset + 28, true);
+        const extraLength = view.getUint16(offset + 30, true);
+        const commentLength = view.getUint16(offset + 32, true);
+        const localHeaderOffset = view.getUint32(offset + 42, true);
+        const name = decoder.decode(bytes.subarray(offset + 46, offset + 46 + fileNameLength));
+
+        if (name.startsWith("lib/") && name.endsWith(".so")) {
+          entries.push({ name, method, compressedSize, localHeaderOffset });
+        }
+        offset += 46 + fileNameLength + extraLength + commentLength;
+      }
+
+      return entries;
+    }
+
+    async function extractEntry(apkBytes, entry) {
+      const view = new DataView(apkBytes.buffer, apkBytes.byteOffset, apkBytes.byteLength);
+      if (view.getUint32(entry.localHeaderOffset, true) !== 0x04034b50) throw new Error("Invalid APK file entry");
+      const fileNameLength = view.getUint16(entry.localHeaderOffset + 26, true);
+      const extraLength = view.getUint16(entry.localHeaderOffset + 28, true);
+      const dataOffset = entry.localHeaderOffset + 30 + fileNameLength + extraLength;
+      const compressed = apkBytes.subarray(dataOffset, dataOffset + entry.compressedSize);
+
+      if (entry.method === 0) return compressed;
+      if (entry.method !== 8) throw new Error(`Unsupported ZIP compression method ${entry.method}`);
+      if (!("DecompressionStream" in window)) throw new Error("This browser cannot decompress APK libraries. Use a current Chrome, Edge, or Firefox release.");
+
+      const stream = new Blob([compressed]).stream().pipeThrough(new DecompressionStream("deflate-raw"));
+      return new Uint8Array(await new Response(stream).arrayBuffer());
+    }
+
+    async function inspectApk(file) {
+      const apkBytes = new Uint8Array(await file.arrayBuffer());
+      const libraries = listNativeLibraries(apkBytes);
+      const soChecks = [];
+
+      for (let index = 0; index < libraries.length; index += 1) {
+        const library = libraries[index];
+        status.textContent = `Inspecting native library ${index + 1} of ${libraries.length}…`;
+        try {
+          const bytes = await extractEntry(apkBytes, library);
+          soChecks.push({ so: library.name, issues: checkSoAlignment(bytes) });
+        } catch (error) {
+          soChecks.push({ so: library.name, issues: [], error: error.message });
+        }
+      }
+
+      const hasIssues = soChecks.some((check) => check.issues.length > 0 || check.error);
+      return {
+        so_checks: soChecks,
+        summary: {
+          native_libraries: libraries.length,
+          so_ok: !hasIssues,
+          RESULT: hasIssues ? "Not 16KB Compliant" : "16KB Page Compliant",
+        },
+      };
+    }
+
+    form.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const file = apkInput.files[0];
+      if (!file) return;
+
+      submitButton.disabled = true;
+      result.hidden = true;
+      status.classList.remove("error");
+      status.textContent = `Reading ${file.name} locally…`;
+
+      try {
+        const report = await inspectApk(file);
+        result.textContent = JSON.stringify(report, null, 2);
+        result.hidden = false;
+        status.textContent = report.summary.native_libraries
+          ? `Checked ${report.summary.native_libraries} native libraries without uploading the APK.`
+          : "No native .so libraries were found in this APK.";
+      } catch (error) {
+        status.classList.add("error");
+        status.textContent = error instanceof Error ? error.message : "Unable to inspect this APK.";
+      } finally {
+        submitButton.disabled = false;
+      }
+    });
   </script>
 </body>
 </html>
